@@ -26,6 +26,19 @@ fn rounded_vertex_coords(rr: &RotatedRect) -> [[i32; 2]; 4] {
         .map(|point| [point.x.round() as i32, point.y.round() as i32])
 }
 
+/// Create the JSON representation of a word or line.
+fn text_item_json<TI: TextItem + ToString>(item: &TI) -> serde_json::Value {
+    let mut json = json!({
+        "text": item.to_string(),
+        "vertices": rounded_vertex_coords(&item.rotated_rect()),
+    });
+    if let Some(confidence) = item.confidence() {
+        // Round to avoid spurious precision in the output.
+        json["confidence"] = json!((confidence as f64 * 1000.).round() / 1000.);
+    }
+    json
+}
+
 /// Format extracted text and hierarchical layout information as JSON.
 ///
 /// The JSON format roughly follows the structure of the ground truth data in
@@ -42,21 +55,10 @@ fn ocr_json(args: FormatJsonArgs) -> serde_json::Value {
         .iter()
         .filter_map(|line| line.as_ref())
         .map(|line| {
-            let word_items: Vec<_> = line
-                .words()
-                .map(|word| {
-                    json!({
-                        "text": word.to_string(),
-                        "vertices": rounded_vertex_coords(&word.rotated_rect()),
-                    })
-                })
-                .collect();
-
-            json!({
-                "text": line.to_string(),
-                "words": word_items,
-                "vertices": rounded_vertex_coords(&line.rotated_rect()),
-            })
+            let word_items: Vec<_> = line.words().map(|word| text_item_json(&word)).collect();
+            let mut line_item = text_item_json(line);
+            line_item["words"] = word_items.into();
+            line_item
         })
         .collect();
 
@@ -202,6 +204,7 @@ mod tests {
             .map(|(i, char)| TextChar {
                 char,
                 rect: Rect::from_tlhw(0, i as i32 * width, 25, width),
+                confidence: None,
             })
             .collect()
     }
@@ -231,6 +234,26 @@ mod tests {
         let expected_json = read_test_file("format-json-expected.json").unwrap();
         let expected: serde_json::Value = serde_json::from_str(&expected_json).unwrap();
         assert_eq!(parsed_json, expected);
+    }
+
+    #[test]
+    fn test_format_json_output_confidence() {
+        let mut chars = gen_text_chars("ab c", 10);
+        for (char, confidence) in chars.iter_mut().zip([1.0, 0.5, 0.9, 0.2]) {
+            char.confidence = Some(confidence);
+        }
+
+        let json = format_json_output(FormatJsonArgs {
+            input_path: "image.jpeg",
+            input_hw: [256, 256],
+            text_lines: &[Some(TextLine::new(chars))],
+        });
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        let line = &json["paragraphs"][0]["lines"][0];
+        assert_eq!(line["confidence"], 0.65);
+        assert_eq!(line["words"][0]["confidence"], 0.75);
+        assert_eq!(line["words"][1]["confidence"], 0.2);
     }
 
     #[test]

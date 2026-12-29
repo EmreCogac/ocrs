@@ -6,7 +6,7 @@ use rten::{thread_pool, Dimension, FloatOperators};
 use rten_imageproc::{
     bounding_rect, BoundingRect, Line, Point, PointF, Polygon, Rect, RotatedRect,
 };
-use rten_sequence::ctc::{CtcDecoder, CtcHypothesis};
+use rten_sequence::ctc::{CtcDecoder, CtcHypothesis, DecodeStep};
 use rten_tensor::prelude::*;
 use rten_tensor::{NdTensor, NdTensorView, NdTensorViewMut, Tensor};
 
@@ -231,6 +231,37 @@ struct LineRecResult {
 
     /// Output label sequence produced by CTC decoding.
     ctc_output: CtcHypothesis,
+
+    /// Probability of each step in `ctc_output`, if the decoding method
+    /// provides one.
+    step_probs: Option<Vec<f32>>,
+}
+
+/// Return the probability of each step in the output of greedy CTC decoding.
+///
+/// `log_probs` is the `(seq, label)` matrix of log probabilities that was
+/// decoded to produce `steps`.
+///
+/// The model can predict the same character at several consecutive positions,
+/// which CTC decoding merges into one step. The position of the step is that of
+/// the first prediction, where the model is often less certain because it has
+/// only seen the edge of the character. Hence this uses the highest probability
+/// of the label between the start of one step and the next.
+fn greedy_step_probs(log_probs: NdTensorView<f32, 2>, steps: &[DecodeStep]) -> Vec<f32> {
+    steps
+        .iter()
+        .enumerate()
+        .map(|(i, step)| {
+            let end = steps
+                .get(i + 1)
+                .map_or(log_probs.size(0), |next| next.pos as usize);
+            (step.pos as usize..end)
+                .map(|pos| log_probs[[pos, step.label as usize]])
+                .max_by(|a, b| a.total_cmp(b))
+                // Rounding errors can produce values slightly above 1.
+                .map_or(0., |log_prob| log_prob.exp().min(1.))
+        })
+        .collect()
 }
 
 /// Combine information from the input and output of text line recognition
@@ -297,6 +328,7 @@ fn text_lines_from_recognition_results(
                             end_x,
                         )
                         .expect("invalid X coords"),
+                        confidence: result.step_probs.as_ref().map(|probs| probs[i]),
                     })
                 })
                 .collect();
@@ -506,10 +538,14 @@ impl TextRecognizer {
                                     &mut input_seq_slice,
                                 );
 
-                                let ctc_output = match decode_method {
-                                    DecodeMethod::Greedy => decoder.decode_greedy(input_seq),
+                                let (ctc_output, step_probs) = match decode_method {
+                                    DecodeMethod::Greedy => {
+                                        let output = decoder.decode_greedy(input_seq);
+                                        let probs = greedy_step_probs(input_seq, output.steps());
+                                        (output, Some(probs))
+                                    }
                                     DecodeMethod::BeamSearch { width } => {
-                                        decoder.decode_beam(input_seq, width)
+                                        (decoder.decode_beam(input_seq, width), None)
                                     }
                                 };
                                 LineRecResult {
@@ -517,6 +553,7 @@ impl TextRecognizer {
                                     rec_input_len: group_width as usize,
                                     ctc_input_len,
                                     ctc_output,
+                                    step_probs,
                                 }
                             })
                             .collect::<Vec<_>>();
@@ -563,8 +600,39 @@ impl TextRecognizer {
 #[cfg(test)]
 mod tests {
     use rten_imageproc::{BoundingRect, Point, Polygon, RotatedRect, Vec2};
+    use rten_sequence::ctc::CtcDecoder;
+    use rten_tensor::prelude::*;
+    use rten_tensor::NdTensor;
 
-    use super::line_polygon;
+    use super::{greedy_step_probs, line_polygon};
+
+    #[test]
+    fn test_greedy_step_probs() {
+        // (seq, label) probabilities, where label 0 is the CTC blank. This
+        // decodes to labels [1, 2, 2].
+        let probs = NdTensor::from([
+            [0.4, 0.6, 0.0],
+            [0.1, 0.9, 0.0],
+            [0.2, 0.0, 0.8],
+            [1.0, 0.0, 0.0],
+            [0.3, 0.0, 0.7],
+            [0.5, 0.1, 0.4],
+        ]);
+        let log_probs = probs.map(|p: &f32| p.ln());
+        let output = CtcDecoder::new().decode_greedy(log_probs.view());
+        let labels: Vec<_> = output.steps().iter().map(|step| step.label).collect();
+        assert_eq!(labels, [1, 2, 2]);
+
+        let step_probs = greedy_step_probs(log_probs.view(), output.steps());
+
+        // The first label is predicted at two positions. The highest
+        // probability should be used.
+        let expected = [0.9, 0.8, 0.7];
+        assert_eq!(step_probs.len(), expected.len());
+        for (actual, expected) in step_probs.into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+    }
 
     #[test]
     fn test_line_polygon() {

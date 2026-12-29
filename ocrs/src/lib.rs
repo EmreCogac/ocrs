@@ -463,6 +463,7 @@ mod tests {
         TextDetectorParams, DEFAULT_ALPHABET,
     };
     use crate::errors::ModelError;
+    use crate::text_items::TextItem;
 
     /// Generate a dummy CHW input image for OCR processing.
     ///
@@ -711,6 +712,9 @@ mod tests {
         assert!(lines.get(0).is_some());
         let line = lines[0].as_ref().unwrap();
         assert_eq!(line.to_string(), expected_text);
+
+        let confidence = line.confidence().unwrap();
+        assert!((0.0..=1.0).contains(&confidence));
 
         Ok(())
     }
