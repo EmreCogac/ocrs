@@ -10,7 +10,7 @@ use rten_tensor::prelude::*;
 use rten_tensor::{NdTensor, NdTensorView};
 
 mod models;
-use models::{load_model, ModelSource};
+use models::{load_model, update_model, ModelSource, UpdateStatus};
 mod output;
 #[cfg(not(target_arch = "wasm32"))]
 mod url;
@@ -126,7 +126,16 @@ struct Args {
     alphabet: Option<String>,
 }
 
-fn parse_args() -> Result<Args, lexopt::Error> {
+/// Action to perform, as specified by command-line arguments.
+enum Command {
+    /// Extract text from an image.
+    ExtractText(Args),
+
+    /// Update cached models to the latest version.
+    UpdateModels,
+}
+
+fn parse_args() -> Result<Command, lexopt::Error> {
     use lexopt::prelude::*;
 
     let mut values = VecDeque::new();
@@ -142,6 +151,7 @@ fn parse_args() -> Result<Args, lexopt::Error> {
     let mut text_line_images = false;
     let mut text_map = false;
     let mut text_mask = false;
+    let mut update = false;
 
     let mut parser = lexopt::Parser::from_env();
     while let Some(arg) = parser.next()? {
@@ -186,6 +196,9 @@ fn parse_args() -> Result<Args, lexopt::Error> {
             Long("text-mask") => {
                 text_mask = true;
             }
+            Long("update") => {
+                update = true;
+            }
             Long("help") => {
                 println!(
                     "Extract text from an image.
@@ -227,6 +240,10 @@ Options:
   --rec-model <path>
 
     Use a custom text recognition model
+
+  --update
+
+    Update the default models to the latest version and exit
 
   --version
 
@@ -270,6 +287,13 @@ Advanced options:
 
     let image = values.pop_front();
 
+    if update {
+        if image.is_some() || clipboard {
+            return Err("cannot use --update with an image".into());
+        }
+        return Ok(Command::UpdateModels);
+    }
+
     let stdin_is_pipe = !std::io::stdin().is_terminal();
 
     let input = match (clipboard, image, stdin_is_pipe) {
@@ -287,7 +311,7 @@ Advanced options:
         }
     };
 
-    Ok(Args {
+    Ok(Command::ExtractText(Args {
         alphabet,
         beam_search,
         debug,
@@ -300,7 +324,7 @@ Advanced options:
         text_mask,
         text_line_images,
         allowed_chars,
-    })
+    }))
 }
 
 /// Default text detection model.
@@ -365,8 +389,26 @@ fn load_image_from_clipboard() -> anyhow::Result<NdTensor<u8, 3>> {
     ))
 }
 
+/// Update cached copies of the default models to the latest version.
+fn update_models() -> anyhow::Result<()> {
+    for url in [DETECTION_MODEL, RECOGNITION_MODEL] {
+        let status = update_model(url).with_context(|| format!("Failed to update {}", url))?;
+        let message = match status {
+            UpdateStatus::Added => "downloaded",
+            UpdateStatus::Updated => "updated",
+            UpdateStatus::Unchanged => "already up to date",
+        };
+        let filename = url.rsplit('/').next().unwrap_or(url);
+        println!("{}: {}", filename, message);
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
-    let args = parse_args()?;
+    let args = match parse_args()? {
+        Command::ExtractText(args) => args,
+        Command::UpdateModels => return Ok(update_models()?),
+    };
 
     // Fetch and load ML models.
     let detection_model_src = args

@@ -58,7 +58,12 @@ $ ocrs image.png
 ```
 
 When the tool is run for the first time, it will download the required models
-automatically and store them in `~/.cache/ocrs`.
+automatically and store them in `~/.cache/ocrs`. To update these to the latest
+version later, run:
+
+```sh
+$ ocrs --update
+```
 
 If ocrs was installed with the `clipboard` feature, you can extract text from
 an image on the system clipboard with:
