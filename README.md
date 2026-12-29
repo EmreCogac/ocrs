@@ -98,6 +98,9 @@ $ ocrs image.png --png -o annotated.png
 See the [ocrs crate README](ocrs/) for details on how to use ocrs as a Rust
 library.
 
+See [js/examples](js/examples) for examples of using ocrs in Node and the
+browser, via WebAssembly.
+
 ## Models and datasets
 
 ocrs uses neural network models written in PyTorch. See the
