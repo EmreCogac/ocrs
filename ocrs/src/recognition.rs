@@ -1,10 +1,12 @@
 use core::f32;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use rayon::prelude::*;
 use rten::{thread_pool, Dimension, FloatOperators};
 use rten_imageproc::{
-    bounding_rect, BoundingRect, Line, Point, PointF, Polygon, Rect, RotatedRect,
+    bounding_rect, min_area_rect, BoundingRect, Line, Point, PointF, Polygon, Rect, RotatedRect,
+    Vec2,
 };
 use rten_sequence::ctc::{CtcDecoder, CtcHypothesis, DecodeStep};
 use rten_tensor::prelude::*;
@@ -74,6 +76,122 @@ fn resized_line_width(orig_width: i32, orig_height: i32, height: i32) -> u32 {
     (height as f32 * aspect_ratio).clamp(min_width, max_width) as u32
 }
 
+/// Minimum angle, in degrees, between a text line and the horizontal for the
+/// line to be rectified before recognition.
+///
+/// The recognition model is trained with slightly rotated inputs and handles
+/// them well. Skipping rectification for these avoids the loss of detail from
+/// resampling the image.
+const MIN_RECTIFY_ANGLE: f32 = 5.;
+
+/// Maximum angle, in degrees, between a text line and the horizontal for the
+/// line to be rectified before recognition.
+///
+/// For lines that are close to vertical, we can't tell from the shape alone
+/// whether this is rotated text, and if so in which direction, or upright text
+/// consisting of a few tall and narrow characters (eg. "I" or "/").
+const MAX_RECTIFY_ANGLE: f32 = 60.;
+
+/// Minimum ratio of length to height for a line to be rectified.
+///
+/// The orientation of shorter lines can't be determined reliably from the shape
+/// of the line.
+const MIN_RECTIFY_ASPECT_RATIO: f32 = 2.;
+
+/// Rotation which makes a text line horizontal.
+///
+/// This maps between coordinates in the input image, and _rectified_
+/// coordinates in which the text line is horizontal.
+#[derive(Clone, Copy, Debug)]
+struct LineRotation {
+    /// Point that the image is rotated around.
+    center: PointF,
+
+    /// Unit vector for the direction of the text line in the input image.
+    direction: Vec2,
+}
+
+impl LineRotation {
+    /// Find the rotation needed to make a line of text horizontal.
+    ///
+    /// Returns `None` if the line does not need to be rotated, or if the
+    /// orientation of the text is unclear.
+    fn from_words(words: &[RotatedRect]) -> Option<LineRotation> {
+        let corners: Vec<PointF> = words.iter().flat_map(|word| word.corners()).collect();
+        let line_rect = min_area_rect(&corners)?;
+
+        let (length, height, direction) = if line_rect.width() >= line_rect.height() {
+            (
+                line_rect.width(),
+                line_rect.height(),
+                line_rect.up_axis().perpendicular(),
+            )
+        } else {
+            (line_rect.height(), line_rect.width(), line_rect.up_axis())
+        };
+
+        if length < height * MIN_RECTIFY_ASPECT_RATIO {
+            return None;
+        }
+
+        // Assume text reads from left to right.
+        let direction = if direction.x < 0. {
+            Vec2::from_yx(-direction.y, -direction.x)
+        } else {
+            direction
+        };
+
+        let angle = direction.y.atan2(direction.x).to_degrees().abs();
+        (MIN_RECTIFY_ANGLE..=MAX_RECTIFY_ANGLE)
+            .contains(&angle)
+            .then_some(LineRotation {
+                center: line_rect.center(),
+                direction,
+            })
+    }
+
+    /// Map a point from image coordinates to rectified coordinates.
+    fn rectify_point(&self, point: PointF) -> PointF {
+        let Vec2 { x: cos, y: sin } = self.direction;
+        let (dy, dx) = (point.y - self.center.y, point.x - self.center.x);
+        Point::from_yx(
+            self.center.y - sin * dx + cos * dy,
+            self.center.x + cos * dx + sin * dy,
+        )
+    }
+
+    /// Map a point from rectified coordinates to image coordinates.
+    fn unrectify_point(&self, point: PointF) -> PointF {
+        let Vec2 { x: cos, y: sin } = self.direction;
+        let (dy, dx) = (point.y - self.center.y, point.x - self.center.x);
+        Point::from_yx(
+            self.center.y + sin * dx + cos * dy,
+            self.center.x + cos * dx - sin * dy,
+        )
+    }
+
+    /// Map a rect from image coordinates to rectified coordinates.
+    fn rectify_rect(&self, rect: &RotatedRect) -> RotatedRect {
+        let center = self.rectify_point(rect.center());
+        let up = rect.up_axis();
+        let up_end = self.rectify_point(Point::from_yx(
+            rect.center().y + up.y,
+            rect.center().x + up.x,
+        ));
+        let up = Vec2::from_yx(up_end.y - center.y, up_end.x - center.x);
+        RotatedRect::new(center, up, rect.width(), rect.height())
+    }
+
+    /// Return the bounding box, in image coordinates, of a rect in rectified
+    /// coordinates.
+    fn unrectify_bounding_rect(&self, rect: Rect) -> Rect {
+        let corners = rect.to_f32().corners().map(|p| self.unrectify_point(p));
+        Polygon::new(corners)
+            .bounding_rect()
+            .integral_bounding_rect()
+    }
+}
+
 /// Details about a text line needed to prepare the input to the text
 /// recognition model.
 #[derive(Clone)]
@@ -81,20 +199,79 @@ struct TextRecLine {
     /// Index of this line in the list of lines found in the image.
     index: usize,
 
+    /// Rotation to apply to the image to make this line horizontal.
+    rotation: Option<LineRotation>,
+
     /// Region of the image containing this line.
+    ///
+    /// If `rotation` is set this is in rectified coordinates, otherwise it is
+    /// in image coordinates.
     region: Polygon,
 
     /// Width to resize this line to.
     resized_width: u32,
 }
 
+impl TextRecLine {
+    /// Create a line from the rects of its words.
+    ///
+    /// `height` is the height that the line will be resized to.
+    fn new(index: usize, words: &[RotatedRect], height: u32) -> TextRecLine {
+        let rotation = LineRotation::from_words(words);
+        let words: Cow<[RotatedRect]> = match rotation {
+            Some(rotation) => words.iter().map(|w| rotation.rectify_rect(w)).collect(),
+            None => words.into(),
+        };
+        let line_rect = bounding_rect(words.iter())
+            .expect("line has no words")
+            .integral_bounding_rect();
+        TextRecLine {
+            index,
+            rotation,
+            region: Polygon::new(line_polygon(&words)),
+            resized_width: resized_line_width(line_rect.width(), line_rect.height(), height as i32),
+        }
+    }
+}
+
+/// Return the value of `image` at `point`, using bilinear interpolation between
+/// the centers of the nearest pixels.
+///
+/// Returns `None` if the point is outside the image.
+fn sample_bilinear(image: NdTensorView<f32, 2>, point: PointF) -> Option<f32> {
+    let [height, width] = image.shape();
+    if !(0. ..height as f32).contains(&point.y) || !(0. ..width as f32).contains(&point.x) {
+        return None;
+    }
+
+    // Get coordinates of top-left pixel and weight for bottom/right pixel.
+    let split = |coord: f32, size: usize| {
+        let coord = (coord - 0.5).clamp(0., (size - 1) as f32);
+        (coord as usize, coord.fract())
+    };
+    let (y, y_weight) = split(point.y, height);
+    let (x, x_weight) = split(point.x, width);
+    let (next_y, next_x) = ((y + 1).min(height - 1), (x + 1).min(width - 1));
+
+    let lerp = |a: f32, b: f32, weight: f32| a + (b - a) * weight;
+    let top = lerp(image[[y, x]], image[[y, next_x]], x_weight);
+    let bottom = lerp(image[[next_y, x]], image[[next_y, next_x]], x_weight);
+    Some(lerp(top, bottom, y_weight))
+}
+
 fn prepare_text_line(
     image: NdTensorView<f32, 3>,
     page_rect: Rect,
-    line_region: &Polygon,
-    resized_width: u32,
+    line: &TextRecLine,
     output_height: usize,
 ) -> NdTensor<f32, 2> {
+    let TextRecLine {
+        region: line_region,
+        rotation,
+        resized_width,
+        ..
+    } = line;
+
     // Page rect adjusted to only contain coordinates that are valid for
     // indexing into the input image.
     let page_index_rect = page_rect.adjust_tlbr(0, 0, -1, -1);
@@ -109,6 +286,19 @@ fn prepare_text_line(
 
     for in_p in line_region.fill_iter() {
         let out_p = Point::from_yx(in_p.y - line_rect.top(), in_p.x - line_rect.left());
+
+        if let Some(rotation) = rotation {
+            let rectified_center = Point::from_yx(in_p.y as f32 + 0.5, in_p.x as f32 + 0.5);
+            let image_point = rotation.unrectify_point(rectified_center);
+            if let (Some(out_pixel), Some(value)) = (
+                line_img.get_mut([out_p.y as usize, out_p.x as usize]),
+                sample_bilinear(grey_chan, image_point),
+            ) {
+                *out_pixel = value;
+            }
+            continue;
+        }
+
         if !page_index_rect.contains_point(in_p) || !page_index_rect.contains_point(out_p) {
             continue;
         }
@@ -118,7 +308,7 @@ fn prepare_text_line(
 
     let resized_line_img = line_img
         .reshaped([1, 1, line_img.size(0), line_img.size(1)])
-        .resize_image([output_height, resized_width as usize])
+        .resize_image([output_height, *resized_width as usize])
         .unwrap();
 
     let out_shape = [resized_line_img.size(2), resized_line_img.size(3)];
@@ -142,13 +332,7 @@ fn prepare_text_line_batch(
     let mut output = NdTensor::full([lines.len(), 1, output_height, output_width], BLACK_VALUE);
 
     for (group_line_index, line) in lines.iter().enumerate() {
-        let resized_line_img = prepare_text_line(
-            image.view(),
-            page_rect,
-            &line.region,
-            line.resized_width,
-            output_height,
-        );
+        let resized_line_img = prepare_text_line(image.view(), page_rect, line, output_height);
         output
             .slice_mut((group_line_index, 0, .., ..(line.resized_width as usize)))
             .copy_from(&resized_line_img);
@@ -298,7 +482,7 @@ fn text_lines_from_recognition_results(
                         result.line.resized_width
                     };
 
-                    // Map X coords to those of the input image.
+                    // Map X coords to the coordinate space of the line region.
                     let [start_x, end_x] = [start_x, end_x]
                         .map(|x| line_rect.left() + (x as f32 * x_scale_factor) as i32);
 
@@ -320,14 +504,19 @@ fn text_lines_from_recognition_results(
                         .nth((step.label - 1) as usize)
                         .unwrap_or('?');
 
+                    let rect =
+                        polygon_slice_bounding_rect(result.line.region.borrow(), start_x, end_x)
+                            .expect("invalid X coords");
+
+                    // Map rect to image coordinates.
+                    let rect = result
+                        .line
+                        .rotation
+                        .map_or(rect, |rotation| rotation.unrectify_bounding_rect(rect));
+
                     Some(TextChar {
                         char,
-                        rect: polygon_slice_bounding_rect(
-                            result.line.region.borrow(),
-                            start_x,
-                            end_x,
-                        )
-                        .expect("invalid X coords"),
+                        rect,
                         confidence: result.step_probs.as_ref().map(|probs| probs[i]),
                     })
                 })
@@ -404,22 +593,10 @@ impl TextRecognizer {
         let [_, img_height, img_width] = image.shape();
         let page_rect = Rect::from_hw(img_height as i32, img_width as i32);
 
-        let line_rect = bounding_rect(line.iter())
-            .expect("line has no words")
-            .integral_bounding_rect();
-
-        let line_poly = Polygon::new(line_polygon(line));
         let rec_img_height = self.input_height();
-        let resized_width =
-            resized_line_width(line_rect.width(), line_rect.height(), rec_img_height as i32);
+        let line = TextRecLine::new(0 /* index */, line, rec_img_height);
 
-        prepare_text_line(
-            image,
-            page_rect,
-            &line_poly,
-            resized_width,
-            rec_img_height as usize,
-        )
+        prepare_text_line(image, page_rect, &line, rec_img_height as usize)
     }
 
     /// Recognize text lines in an image.
@@ -460,20 +637,12 @@ impl TextRecognizer {
         let rec_img_height = self.input_height();
         let mut line_groups: HashMap<i32, Vec<TextRecLine>> = HashMap::new();
         for (line_index, word_rects) in lines.iter().enumerate() {
-            let line_rect = bounding_rect(word_rects.iter())
-                .expect("line has no words")
-                .integral_bounding_rect();
-            let resized_width =
-                resized_line_width(line_rect.width(), line_rect.height(), rec_img_height as i32);
-            let group_width = resized_width.next_multiple_of(50);
+            let line = TextRecLine::new(line_index, word_rects, rec_img_height);
+            let group_width = line.resized_width.next_multiple_of(50);
             line_groups
                 .entry(group_width as i32)
                 .or_default()
-                .push(TextRecLine {
-                    index: line_index,
-                    region: Polygon::new(line_polygon(word_rects)),
-                    resized_width,
-                });
+                .push(line);
         }
 
         // Split large line groups up into smaller batches that can be processed
@@ -599,12 +768,140 @@ impl TextRecognizer {
 
 #[cfg(test)]
 mod tests {
-    use rten_imageproc::{BoundingRect, Point, Polygon, RotatedRect, Vec2};
+    use rten_imageproc::{BoundingRect, Point, PointF, Polygon, Rect, RotatedRect, Vec2};
     use rten_sequence::ctc::CtcDecoder;
     use rten_tensor::prelude::*;
     use rten_tensor::NdTensor;
 
-    use super::{greedy_step_probs, line_polygon};
+    use crate::preprocess::BLACK_VALUE;
+
+    use super::{
+        greedy_step_probs, line_polygon, prepare_text_line, sample_bilinear, LineRotation,
+        TextRecLine,
+    };
+
+    /// Create the rects for a line of text which has been rotated clockwise by
+    /// `angle` degrees around `center`.
+    fn gen_rotated_line(center: PointF, angle: f32, n_words: i32) -> Vec<RotatedRect> {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let (word_width, word_height, word_spacing) = (50., 20., 60.);
+        (0..n_words)
+            .map(|i| {
+                let offset = (i as f32 - (n_words - 1) as f32 / 2.) * word_spacing;
+                let word_center = Point::from_yx(center.y + sin * offset, center.x + cos * offset);
+                let up = Vec2::from_yx(-cos, sin);
+                RotatedRect::new(word_center, up, word_width, word_height)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_line_rotation_from_words() {
+        let center = Point::from_yx(200., 200.);
+
+        // Lines which should be rectified.
+        for angle in [-45., -20., -10., 10., 20., 45.] {
+            for n_words in [1, 3] {
+                let words = gen_rotated_line(center, angle, n_words);
+                let rotation = LineRotation::from_words(&words).unwrap();
+
+                // Check that words are horizontal and ordered from left to
+                // right after rectification.
+                let rects: Vec<_> = words.iter().map(|w| rotation.rectify_rect(w)).collect();
+                for rect in &rects {
+                    let bounds = rect.bounding_rect();
+                    assert!((bounds.width() - 50.).abs() < 0.1);
+                    assert!((bounds.height() - 20.).abs() < 0.1);
+                    assert!((bounds.center().y - rects[0].center().y).abs() < 0.1);
+                }
+                assert!(rects.is_sorted_by_key(|r| r.center().x));
+
+                let point = Point::from_yx(12., 34.);
+                let mapped = rotation.unrectify_point(rotation.rectify_point(point));
+                assert!(point.distance(mapped) < 0.01);
+            }
+        }
+
+        // Lines which are close to horizontal or vertical.
+        for angle in [-90., -80., -2., 0., 2., 80., 90.] {
+            let words = gen_rotated_line(center, angle, 3);
+            assert!(LineRotation::from_words(&words).is_none());
+        }
+
+        // Line which is too short to determine the orientation.
+        let up = Vec2::from_yx(-1., 0.5);
+        let word = RotatedRect::new(center, up, 25., 20.);
+        assert!(LineRotation::from_words(&[word]).is_none());
+    }
+
+    #[test]
+    fn test_prepare_rotated_text_line() {
+        // Create an image where the left half of a rotated line is grey, the
+        // right half is white and everything else is black.
+        let words = gen_rotated_line(Point::from_yx(100., 100.), 30., 2);
+        let mut image = NdTensor::full([1, 200, 200], BLACK_VALUE);
+        for (word, color) in words.iter().zip([0., 0.5]) {
+            // Expand words to fill the space between them.
+            let word = word.expanded(10., 10.);
+            for y in 0..200 {
+                for x in 0..200 {
+                    if word.contains(Point::from_yx(y as f32 + 0.5, x as f32 + 0.5)) {
+                        image[[0, y, x]] = color;
+                    }
+                }
+            }
+        }
+
+        let height = 64;
+        let page_rect = Rect::from_hw(200, 200);
+        let line = TextRecLine::new(0, &words, height);
+        let line_img = prepare_text_line(image.view(), page_rect, &line, height as usize);
+
+        // The extracted image should have the dimensions of the un-rotated line.
+        let [out_height, out_width] = line_img.shape();
+        assert_eq!(out_height, height as usize);
+        let aspect_ratio = out_width as f32 / out_height as f32;
+        assert!((aspect_ratio - 110. / 20.).abs() < 0.5);
+
+        // It should contain just the two halves of the line. Ignore pixels near
+        // the edges, which are affected by interpolation.
+        let margin = 6;
+        for y in margin..out_height - margin {
+            for x in margin..out_width - margin {
+                let expected = if x < out_width / 2 - margin {
+                    0.
+                } else if x > out_width / 2 + margin {
+                    0.5
+                } else {
+                    continue;
+                };
+                let actual = line_img[[y, x]];
+                assert!((actual - expected).abs() < 0.05, "wrong value at {y}, {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_sample_bilinear() {
+        let image = NdTensor::from([[0., 1.], [2., 3.]]);
+        let sample = |y, x| sample_bilinear(image.view(), Point::from_yx(y, x));
+
+        // Pixel centers
+        assert_eq!(sample(0.5, 0.5), Some(0.));
+        assert_eq!(sample(1.5, 1.5), Some(3.));
+
+        // Between pixels
+        assert_eq!(sample(0.5, 1.0), Some(0.5));
+        assert_eq!(sample(1.0, 1.0), Some(1.5));
+
+        // Edges of image
+        assert_eq!(sample(0., 0.), Some(0.));
+        assert_eq!(sample(1.9, 1.9), Some(3.));
+
+        // Outside image
+        assert_eq!(sample(-0.1, 0.), None);
+        assert_eq!(sample(0., 2.), None);
+    }
 
     #[test]
     fn test_greedy_step_probs() {
