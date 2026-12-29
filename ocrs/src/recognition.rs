@@ -685,10 +685,12 @@ impl TextRecognizer {
                         let mut rec_output = self.run(rec_input)?;
 
                         if alphabet_len + 1 != rec_output.size(2) {
+                            // The model has one class per character, plus one
+                            // for the CTC blank.
                             return Err(ModelError::WrongOutput(format!(
-                                "output column count ({}) does not match alphabet size ({})",
-                                rec_output.size(2),
-                                alphabet_len + 1
+                                "recognition model requires an alphabet with {} characters, but it has {}",
+                                rec_output.size(2).saturating_sub(1),
+                                alphabet_len
                             )));
                         }
 

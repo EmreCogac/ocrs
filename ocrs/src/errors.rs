@@ -116,6 +116,9 @@ pub(crate) enum ModelError {
     #[error("model input shape is not supported")]
     UnsupportedInputShape,
 
+    #[error("model has invalid value \"{value}\" for metadata field \"{field}\"")]
+    InvalidMetadata { field: &'static str, value: String },
+
     #[error("model run failed")]
     RunFailed(#[source] BoxError),
 
@@ -130,6 +133,7 @@ impl From<ModelError> for OcrError {
             ModelError::NoInputs
             | ModelError::NoInputShape
             | ModelError::UnsupportedInputShape
+            | ModelError::InvalidMetadata { .. }
             | ModelError::WrongOutput(_) => {
                 OcrError::new(OcrErrorKind::IncompatibleModel).with_message(err.to_string())
             }
