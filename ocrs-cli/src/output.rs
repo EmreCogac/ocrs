@@ -48,6 +48,7 @@ fn ocr_json(args: FormatJsonArgs) -> serde_json::Value {
     let FormatJsonArgs {
         input_path,
         input_hw,
+        rotation,
         text_lines,
     } = args;
 
@@ -64,7 +65,7 @@ fn ocr_json(args: FormatJsonArgs) -> serde_json::Value {
 
     let [height, width] = input_hw;
 
-    json!({
+    let mut json = json!({
         "url": input_path,
         "image_width": width,
         "image_height": height,
@@ -74,13 +75,22 @@ fn ocr_json(args: FormatJsonArgs) -> serde_json::Value {
         "paragraphs": [{
             "lines": serde_json::Value::Array(line_items),
         }]
-    })
+    });
+    if let Some(rotation) = rotation {
+        json["rotation"] = rotation.into();
+    }
+    json
 }
 
 /// Input data for [format_json_output].
 pub struct FormatJsonArgs<'a> {
     pub input_path: &'a str,
     pub input_hw: [usize; 2],
+
+    /// Clockwise rotation in degrees that was applied to the image before OCR,
+    /// if orientation detection was enabled. `input_hw` and the coordinates of
+    /// text are relative to the rotated image.
+    pub rotation: Option<u32>,
 
     /// Lines of text recognized by OCR engine.
     pub text_lines: &'a [Option<TextLine>],
@@ -227,6 +237,7 @@ mod tests {
         let json = format_json_output(FormatJsonArgs {
             input_path: "image.jpeg",
             input_hw: [256, 256],
+            rotation: None,
             text_lines: lines,
         });
         let parsed_json: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -246,6 +257,7 @@ mod tests {
         let json = format_json_output(FormatJsonArgs {
             input_path: "image.jpeg",
             input_hw: [256, 256],
+            rotation: None,
             text_lines: &[Some(TextLine::new(chars))],
         });
         let json: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -254,6 +266,18 @@ mod tests {
         assert_eq!(line["confidence"], 0.65);
         assert_eq!(line["words"][0]["confidence"], 0.75);
         assert_eq!(line["words"][1]["confidence"], 0.2);
+    }
+
+    #[test]
+    fn test_format_json_output_rotation() {
+        let json = format_json_output(FormatJsonArgs {
+            input_path: "image.jpeg",
+            input_hw: [256, 256],
+            rotation: Some(90),
+            text_lines: &[],
+        });
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json["rotation"], 90);
     }
 
     #[test]

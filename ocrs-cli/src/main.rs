@@ -11,6 +11,8 @@ use rten_tensor::{NdTensor, NdTensorView};
 
 mod models;
 use models::{load_model, update_model, ModelSource, UpdateStatus};
+mod orientation;
+use orientation::{find_orientation, rotate_image};
 mod output;
 #[cfg(not(target_arch = "wasm32"))]
 mod url;
@@ -108,6 +110,9 @@ struct Args {
     /// Use beam search for sequence decoding.
     beam_search: bool,
 
+    /// Find the orientation of the text and rotate the image to make it upright.
+    detect_orientation: bool,
+
     /// Generate a text probability map.
     text_map: bool,
 
@@ -144,6 +149,7 @@ fn parse_args() -> Result<Command, lexopt::Error> {
     let mut beam_search = false;
     let mut clipboard = false;
     let mut debug = false;
+    let mut detect_orientation = false;
     let mut detection_model = None;
     let mut output_format = OutputFormat::Text;
     let mut output_path = None;
@@ -174,6 +180,9 @@ fn parse_args() -> Result<Command, lexopt::Error> {
             }
             Long("detect-model") => {
                 detection_model = Some(parser.value()?.string()?);
+            }
+            Long("detect-orientation") => {
+                detect_orientation = true;
             }
             Short('j') | Long("json") => {
                 output_format = OutputFormat::Json;
@@ -224,6 +233,12 @@ Options:
   --detect-model <path>
 
     Use a custom text detection model
+
+  --detect-orientation
+
+    Rotate the image by a multiple of 90 degrees if needed to make the text
+    upright. This makes processing slower. Coordinates in the output are
+    relative to the rotated image.
 
   -j, --json
 
@@ -285,6 +300,11 @@ Advanced options:
         }
     }
 
+    if detect_orientation && beam_search {
+        // Detecting orientation requires per-character confidence scores.
+        return Err("cannot use both --detect-orientation and --beam".into());
+    }
+
     let image = values.pop_front();
 
     if update {
@@ -315,6 +335,7 @@ Advanced options:
         alphabet,
         beam_search,
         debug,
+        detect_orientation,
         detection_model,
         input,
         output_format,
@@ -458,6 +479,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         InputSource::Stdin => (load_image_from_stdin()?, "<stdin>".to_string()),
     };
 
+    let (color_img, rotation) = if args.detect_orientation {
+        let quarter_turns = find_orientation(&engine, color_img.view())?;
+        let rotated = rotate_image(color_img.view(), quarter_turns);
+        (rotated, Some(quarter_turns * 90))
+    } else {
+        (color_img, None)
+    };
+
     // Preprocess image for use with OCR engine.
     let color_img_source = ImageSource::from_tensor(color_img.view(), DimOrder::Hwc)?;
     let ocr_input = engine.prepare_input(color_img_source)?;
@@ -506,6 +535,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let content = format_json_output(FormatJsonArgs {
                 input_path: &input_path,
                 input_hw: color_img.shape()[..2].try_into()?,
+                rotation,
                 text_lines: &line_texts,
             });
             write_output_str(content)?;
