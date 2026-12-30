@@ -108,6 +108,11 @@ ocrs uses neural network models written in PyTorch. See the
 details about the models and datasets, as well as tools for training custom
 models.
 
+If a custom model uses a different alphabet or detection threshold than the
+default models, use
+[tools/set-model-metadata.py](tools/set-model-metadata.py) to store these
+settings in the model. ocrs will then use them automatically.
+
 ## Development
 
 To build and run the ocrs library and CLI tool locally you will need a recent
