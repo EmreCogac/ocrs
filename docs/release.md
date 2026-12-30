@@ -12,3 +12,12 @@ multiple crates from a single repository.
    crates with changes in the new release. You can also use the `--exclude` flag
    to exclude packages that haven't changed.
 4. If the dry run looks good, run step 2 again with the `--execute` flag
+
+## Publishing the npm package
+
+1. Update `version` in `js/package.json`
+2. Run `just wasm` to build the package contents
+3. In the `js` directory, run `npm publish --dry-run --access public` and check
+   that the listed files include `dist/ocrs.js`, `dist/ocrs.d.ts` and
+   `dist/ocrs_bg.wasm`
+4. Run `npm publish --access public`
