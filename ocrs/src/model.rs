@@ -2,6 +2,14 @@ use rten_tensor::{Tensor, TensorView};
 
 use crate::errors::ModelError;
 
+/// Name of the metadata field in text recognition models which specifies the
+/// alphabet.
+pub const ALPHABET_FIELD: &str = "ocrs.alphabet";
+
+/// Name of the metadata field in text detection models which specifies the
+/// default confidence threshold.
+pub const DETECTION_THRESHOLD_FIELD: &str = "ocrs.detection_threshold";
+
 /// Interface for running an ML model.
 pub trait Model {
     /// Return the expected input shape as a mix of fixed and dynamic-sized
@@ -14,6 +22,11 @@ pub trait Model {
         input: TensorView<f32>,
         opts: Option<rten::RunOptions>,
     ) -> Result<Tensor<f32>, ModelError>;
+
+    /// Return the value of a custom metadata field.
+    fn metadata(&self, _name: &str) -> Option<&str> {
+        None
+    }
 }
 
 impl Model for rten::Model {
@@ -41,5 +54,9 @@ impl Model for rten::Model {
             .try_into()
             .map_err(|err: rten::TryFromValueError| ModelError::WrongOutput(err.to_string()))?;
         Ok(output)
+    }
+
+    fn metadata(&self, name: &str) -> Option<&str> {
+        rten::Model::metadata(self).get(name)
     }
 }

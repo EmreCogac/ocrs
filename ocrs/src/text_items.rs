@@ -28,6 +28,16 @@ pub trait TextItem {
         // text is horizontal and upright (ie. rotation angle < 180°).
         rect.orient_towards(Vec2::from_yx(-1., 0.))
     }
+
+    /// Return the mean of the [confidence](TextChar::confidence) of all
+    /// characters in this item.
+    ///
+    /// Returns `None` if confidence is not available for some characters.
+    fn confidence(&self) -> Option<f32> {
+        let chars = self.chars();
+        let sum = chars.iter().map(|c| c.confidence).sum::<Option<f32>>()?;
+        Some(sum / chars.len() as f32)
+    }
 }
 
 fn fmt_text_item<TI: TextItem>(item: &TI, f: &mut fmt::Formatter) -> fmt::Result {
@@ -51,6 +61,21 @@ pub struct TextChar {
 
     /// Approximate bounding rectangle of character in input image.
     pub rect: Rect,
+
+    /// Probability that the recognition model assigned to this character, in
+    /// the range `[0, 1]`.
+    ///
+    /// This is a relative measure of how certain the model is. It is not
+    /// calibrated, so a value of 0.9 does not mean that the character is
+    /// correct 90% of the time.
+    ///
+    /// This is only available when using [`DecodeMethod::Greedy`]. Beam search
+    /// scores whole lines rather than individual characters, so this is `None`
+    /// when using [`DecodeMethod::BeamSearch`].
+    ///
+    /// [`DecodeMethod::Greedy`]: crate::DecodeMethod::Greedy
+    /// [`DecodeMethod::BeamSearch`]: crate::DecodeMethod::BeamSearch
+    pub confidence: Option<f32>,
 }
 
 /// Result of recognizing a line of text.
@@ -124,6 +149,7 @@ mod tests {
             .map(|(i, char)| TextChar {
                 char,
                 rect: Rect::from_tlhw(0, i as i32 * width, 25, width),
+                confidence: None,
             })
             .collect()
     }
@@ -156,6 +182,26 @@ mod tests {
         );
 
         // TODO - Add cases for non-horizontal words.
+    }
+
+    #[test]
+    fn test_item_confidence() {
+        let mut chars = gen_text_chars("ab cd", 10 /* char_width */);
+        assert_eq!(TextLine::new(chars.clone()).confidence(), None);
+
+        for (char, confidence) in chars.iter_mut().zip([1.0, 0.5, 0.75, 0.25, 0.0]) {
+            char.confidence = Some(confidence);
+        }
+        let line = TextLine::new(chars.clone());
+        assert_eq!(line.confidence(), Some(0.5));
+
+        // Word confidence only depends on the characters in that word.
+        let words: Vec<_> = line.words().map(|w| w.confidence()).collect();
+        assert_eq!(words, [Some(0.75), Some(0.125)]);
+
+        // Confidence is unavailable if any character is missing it.
+        chars[1].confidence = None;
+        assert_eq!(TextLine::new(chars).confidence(), None);
     }
 
     #[test]

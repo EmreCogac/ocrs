@@ -10,7 +10,9 @@ use rten_tensor::prelude::*;
 use rten_tensor::{NdTensor, NdTensorView};
 
 mod models;
-use models::{load_model, ModelSource};
+use models::{load_model, update_model, ModelSource, UpdateStatus};
+mod orientation;
+use orientation::{find_orientation, rotate_image};
 mod output;
 #[cfg(not(target_arch = "wasm32"))]
 mod url;
@@ -108,6 +110,9 @@ struct Args {
     /// Use beam search for sequence decoding.
     beam_search: bool,
 
+    /// Find the orientation of the text and rotate the image to make it upright.
+    detect_orientation: bool,
+
     /// Generate a text probability map.
     text_map: bool,
 
@@ -126,7 +131,16 @@ struct Args {
     alphabet: Option<String>,
 }
 
-fn parse_args() -> Result<Args, lexopt::Error> {
+/// Action to perform, as specified by command-line arguments.
+enum Command {
+    /// Extract text from an image.
+    ExtractText(Args),
+
+    /// Update cached models to the latest version.
+    UpdateModels,
+}
+
+fn parse_args() -> Result<Command, lexopt::Error> {
     use lexopt::prelude::*;
 
     let mut values = VecDeque::new();
@@ -135,6 +149,7 @@ fn parse_args() -> Result<Args, lexopt::Error> {
     let mut beam_search = false;
     let mut clipboard = false;
     let mut debug = false;
+    let mut detect_orientation = false;
     let mut detection_model = None;
     let mut output_format = OutputFormat::Text;
     let mut output_path = None;
@@ -142,6 +157,7 @@ fn parse_args() -> Result<Args, lexopt::Error> {
     let mut text_line_images = false;
     let mut text_map = false;
     let mut text_mask = false;
+    let mut update = false;
 
     let mut parser = lexopt::Parser::from_env();
     while let Some(arg) = parser.next()? {
@@ -165,6 +181,9 @@ fn parse_args() -> Result<Args, lexopt::Error> {
             Long("detect-model") => {
                 detection_model = Some(parser.value()?.string()?);
             }
+            Long("detect-orientation") => {
+                detect_orientation = true;
+            }
             Short('j') | Long("json") => {
                 output_format = OutputFormat::Json;
             }
@@ -185,6 +204,9 @@ fn parse_args() -> Result<Args, lexopt::Error> {
             }
             Long("text-mask") => {
                 text_mask = true;
+            }
+            Long("update") => {
+                update = true;
             }
             Long("help") => {
                 println!(
@@ -212,6 +234,12 @@ Options:
 
     Use a custom text detection model
 
+  --detect-orientation
+
+    Rotate the image by a multiple of 90 degrees if needed to make the text
+    upright. This makes processing slower. Coordinates in the output are
+    relative to the rotated image.
+
   -j, --json
 
     Output text and structure in JSON format
@@ -227,6 +255,10 @@ Options:
   --rec-model <path>
 
     Use a custom text recognition model
+
+  --update
+
+    Update the default models to the latest version and exit
 
   --version
 
@@ -268,7 +300,19 @@ Advanced options:
         }
     }
 
+    if detect_orientation && beam_search {
+        // Detecting orientation requires per-character confidence scores.
+        return Err("cannot use both --detect-orientation and --beam".into());
+    }
+
     let image = values.pop_front();
+
+    if update {
+        if image.is_some() || clipboard {
+            return Err("cannot use --update with an image".into());
+        }
+        return Ok(Command::UpdateModels);
+    }
 
     let stdin_is_pipe = !std::io::stdin().is_terminal();
 
@@ -287,10 +331,11 @@ Advanced options:
         }
     };
 
-    Ok(Args {
+    Ok(Command::ExtractText(Args {
         alphabet,
         beam_search,
         debug,
+        detect_orientation,
         detection_model,
         input,
         output_format,
@@ -300,7 +345,7 @@ Advanced options:
         text_mask,
         text_line_images,
         allowed_chars,
-    })
+    }))
 }
 
 /// Default text detection model.
@@ -365,8 +410,26 @@ fn load_image_from_clipboard() -> anyhow::Result<NdTensor<u8, 3>> {
     ))
 }
 
+/// Update cached copies of the default models to the latest version.
+fn update_models() -> anyhow::Result<()> {
+    for url in [DETECTION_MODEL, RECOGNITION_MODEL] {
+        let status = update_model(url).with_context(|| format!("Failed to update {}", url))?;
+        let message = match status {
+            UpdateStatus::Added => "downloaded",
+            UpdateStatus::Updated => "updated",
+            UpdateStatus::Unchanged => "already up to date",
+        };
+        let filename = url.rsplit('/').next().unwrap_or(url);
+        println!("{}: {}", filename, message);
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
-    let args = parse_args()?;
+    let args = match parse_args()? {
+        Command::ExtractText(args) => args,
+        Command::UpdateModels => return Ok(update_models()?),
+    };
 
     // Fetch and load ML models.
     let detection_model_src = args
@@ -396,26 +459,32 @@ fn main() -> Result<(), Box<dyn Error>> {
     })?;
 
     // Initialize OCR engine.
-    #[allow(clippy::needless_update)]
-    let engine = OcrEngine::new(OcrEngineParams {
-        detection_model: Some(detection_model),
-        recognition_model: Some(recognition_model),
-        debug: args.debug,
-        alphabet: args.alphabet,
-        decode_method: if args.beam_search {
+    let params = OcrEngineParams::default()
+        .with_detection_model(Some(detection_model))
+        .with_recognition_model(Some(recognition_model))
+        .with_debug(args.debug)
+        .with_alphabet(args.alphabet)
+        .with_decode_method(if args.beam_search {
             DecodeMethod::BeamSearch { width: 100 }
         } else {
             DecodeMethod::Greedy
-        },
-        allowed_chars: args.allowed_chars,
-        ..Default::default()
-    })?;
+        })
+        .with_allowed_chars(args.allowed_chars);
+    let engine = OcrEngine::new(params)?;
 
     // Read image into HWC tensor.
     let (color_img, input_path): (NdTensor<u8, 3>, String) = match &args.input {
         InputSource::Clipboard => (load_image_from_clipboard()?, "<clipboard>".to_string()),
         InputSource::File(path) => (load_image_from_file(path)?, path.clone()),
         InputSource::Stdin => (load_image_from_stdin()?, "<stdin>".to_string()),
+    };
+
+    let (color_img, rotation) = if args.detect_orientation {
+        let quarter_turns = find_orientation(&engine, color_img.view())?;
+        let rotated = rotate_image(color_img.view(), quarter_turns);
+        (rotated, Some(quarter_turns * 90))
+    } else {
+        (color_img, None)
     };
 
     // Preprocess image for use with OCR engine.
@@ -466,6 +535,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let content = format_json_output(FormatJsonArgs {
                 input_path: &input_path,
                 input_hw: color_img.shape()[..2].try_into()?,
+                rotation,
                 text_lines: &line_texts,
             });
             write_output_str(content)?;

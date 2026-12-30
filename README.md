@@ -58,7 +58,12 @@ $ ocrs image.png
 ```
 
 When the tool is run for the first time, it will download the required models
-automatically and store them in `~/.cache/ocrs`.
+automatically and store them in `~/.cache/ocrs`. To update these to the latest
+version later, run:
+
+```sh
+$ ocrs --update
+```
 
 If ocrs was installed with the `clipboard` feature, you can extract text from
 an image on the system clipboard with:
@@ -93,12 +98,20 @@ $ ocrs image.png --png -o annotated.png
 See the [ocrs crate README](ocrs/) for details on how to use ocrs as a Rust
 library.
 
+See [js/examples](js/examples) for examples of using ocrs in Node and the
+browser, via WebAssembly.
+
 ## Models and datasets
 
 ocrs uses neural network models written in PyTorch. See the
 [ocrs-models](https://github.com/robertknight/ocrs-models) repository for more
 details about the models and datasets, as well as tools for training custom
 models.
+
+If a custom model uses a different alphabet or detection threshold than the
+default models, use
+[tools/set-model-metadata.py](tools/set-model-metadata.py) to store these
+settings in the model. ocrs will then use them automatically.
 
 ## Development
 
