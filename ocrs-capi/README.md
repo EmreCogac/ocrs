@@ -33,10 +33,11 @@ cargo build -p ocrs-capi --release
 The library name is `ocrs_capi` (not `ocrs`), because the `ocrs` name is
 already taken by the `ocrs` crate.
 
-Custom models in ONNX format can be loaded by enabling the `onnx` feature:
+Support for models in ONNX format is enabled by default. If you only use models in
+`.rten` format, you can reduce the size of the library by disabling it:
 
 ```sh
-cargo build -p ocrs-capi --release --features onnx
+cargo build -p ocrs-capi --release --no-default-features
 ```
 
 ## Testing

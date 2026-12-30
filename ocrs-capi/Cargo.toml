@@ -24,8 +24,8 @@ cbindgen = { version = "=0.29.4", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 
 [features]
-default = []
-# Support loading custom models in ONNX format
+default = ["onnx"]
+# Support loading models in ONNX format. The default models use this format.
 onnx = ["ocrs/onnx"]
 
 [lib]
